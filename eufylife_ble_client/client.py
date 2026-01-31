@@ -104,6 +104,7 @@ RETRY_BACKOFF_EXCEPTIONS = (BleakDBusError,)
 _LOGGER = logging.getLogger(__name__)
 DEFAULT_ATTEMPTS = 3
 
+
 class EufyLifeBLEDevice:
     _operation_lock = asyncio.Lock()
     _state = EufyLifeBLEState()
@@ -344,8 +345,9 @@ class EufyLifeBLEDevice:
         is_final = data[9] == 0x00
         final_weight_kg = weight_kg if is_final else None
         weight_limit_exceeded = data[9] == 0x02
+        two_leg_impedance = (data[2] << 8 | data[1])/10.0
 
-        self._set_state_and_fire_callbacks(EufyLifeBLEState(weight_kg, final_weight_kg, None, weight_limit_exceeded))
+        self._set_state_and_fire_callbacks(EufyLifeBLEState(weight_kg, final_weight_kg, None, weight_limit_exceeded, two_leg_impedance))
 
     def _handle_weight_update_t9148_t9149(self, data: bytearray) -> None:
         if len(data) != 16 or data[0] != 0xCF or data[2] != 0x00:
