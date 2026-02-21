@@ -140,7 +140,12 @@ class EufyLifeBLEDevice:
     @property
     def supports_heart_rate(self) -> bool:
         """Return whether the device supports heart rate measurements."""
-        return self._model_id == "eufy T9149"
+        return self._model_id in ["eufy T9149", "eufy T9150"]
+
+    @property
+    def supports_impedance(self) -> bool:
+        """Return whether the device supports impedance measurements."""
+        return self._model_id == "eufy T9150"
 
     @property
     def is_connected(self) -> bool:
@@ -274,7 +279,7 @@ class EufyLifeBLEDevice:
         if len(values) > 1:
             _LOGGER.debug("Multiple advertisement packets found: %s", values)
             if self._model_id in ["eufy T9130", "eufy T9150"]:
-                valid_data = next((data for data in values if len(data) >= 18 and data[10] in [0x01, 0x05]), None)
+                valid_data = next((data for data in values if len(data) >= 18 and data[10] in [0x01, 0x05, 0x25, 0x65, 0xA5, 0xE5]), None)
                 if valid_data is None:
                     return
                 data = valid_data
@@ -286,7 +291,7 @@ class EufyLifeBLEDevice:
         _LOGGER.debug("Handling advertisement data: %s", data.hex())
 
         if self._model_id in ["eufy T9130", "eufy T9150"]:
-            if len(data) >= 18 and data[10] in [0x01, 0x05]:
+            if len(data) >= 18 and data[10] in [0x01, 0x05, 0x25, 0x65, 0xA5, 0xE5]:
                 self._handle_advertisement_weight_update_t9130_t9150(data)
         elif self._model_id in ["eufy T9146", "eufy T9147"]:
             if len(data) == 18 and data[4] == 0xCF:
@@ -299,10 +304,24 @@ class EufyLifeBLEDevice:
 
     def _handle_advertisement_weight_update_t9130_t9150(self, data: bytearray) -> None:
         weight_kg = ((data[13] << 8) | data[12]) / 100
-        is_final = data[10] == 0x05
+        is_final = data[10] != 0x01
         final_weight_kg = weight_kg if is_final else None
 
-        self._set_state_and_fire_callbacks(EufyLifeBLEState(weight_kg, final_weight_kg, None, False))
+        # Parse impedance from bytes 17-18 (uint16 LE / 10) when body comp bit is set
+        impedance = None
+        if len(data) >= 19 and (data[10] & 0x20):
+            impedance_raw = (data[18] << 8) | data[17]
+            if impedance_raw > 0:
+                impedance = impedance_raw / 10
+
+        # Parse heart rate from byte 15 in the final body comp packet
+        heart_rate = None
+        if len(data) >= 16 and (data[11] & 0x80) and data[15] > 0:
+            heart_rate = data[15]
+
+        self._set_state_and_fire_callbacks(EufyLifeBLEState(
+            weight_kg, final_weight_kg, heart_rate, False, impedance
+        ))
 
     def _handle_advertisement_weight_update_t9148_t9149(self, data: bytearray) -> None:
         weight_kg = ((data[4] << 8) | data[3]) / 100
