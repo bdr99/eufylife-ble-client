@@ -29,7 +29,7 @@ MODEL_TO_NAME = {
 MODELS: dict[str, DeviceModel] = {
     "eufy T9120": DeviceModel(
         name="Smart Scale A1",
-        advertisement_data_contains_state=False,
+        advertisement_data_contains_state=True,
         auth_characteristics=[],
         notify_characteristics=["0000FFF4-0000-1000-8000-00805f9b34fb"],
         write_characteristics=["0000FFF1-0000-1000-8000-00805f9b34fb"],
@@ -143,6 +143,11 @@ class EufyLifeBLEDevice:
         return self._model_id == "eufy T9149"
 
     @property
+    def supports_impedance(self) -> bool:
+        """Return whether the device supports impedance measurements."""
+        return self._model_id in ["eufy T9120", "eufy T9146", "eufy T9147"]
+
+    @property
     def is_connected(self) -> bool:
         """Return whether the device is connected."""
         return self._client and self._client.is_connected
@@ -198,17 +203,20 @@ class EufyLifeBLEDevice:
         if self._connect_lock.locked():
             _LOGGER.debug(
                 "%s: Connection already in progress, waiting for it to complete",
-                self._model_id
+                self._model_id,
             )
+    
         if self.is_connected:
             self._reset_disconnect_timer()
             return
+    
         async with self._connect_lock:
-            # Check again while holding the lock
             if self.is_connected:
                 self._reset_disconnect_timer()
                 return
+    
             _LOGGER.debug("%s: Connecting", self._model_id)
+    
             client = await establish_connection(
                 BleakClientWithServiceCache,
                 self._ble_device,
@@ -217,24 +225,54 @@ class EufyLifeBLEDevice:
                 use_services_cache=True,
                 ble_device_callback=lambda: self._ble_device,
             )
+    
             _LOGGER.debug("%s: Connected", self._model_id)
+    
             resolved = self._resolve_characteristics(client.services)
             if not resolved:
-                # Try to handle services failing to load
-                resolved = self._resolve_characteristics(await client.get_services())
-
+                resolved = self._resolve_characteristics(
+                    await client.get_services()
+                )
+    
+            if not resolved:
+                _LOGGER.debug(
+                    "%s: Failed to resolve characteristics",
+                    self._model_id,
+                )
+                await client.disconnect()
+                return
+    
             self._client = client
             self._reset_disconnect_timer()
-
-            _LOGGER.debug(
-                "%s: Subscribe to notifications", self._model_id
-            )
-            await client.start_notify(self._notify_char, self._notification_handler)
-            if self._auth_char is not None:
-                await client.start_notify(self._auth_char, self._notification_handler_auth)
-
-            await self._authenticate_if_needed()
-
+    
+            _LOGGER.debug("%s: Subscribe to notifications", self._model_id)
+    
+            try:
+                await client.start_notify(
+                    self._notify_char,
+                    self._notification_handler,
+                )
+    
+                if self._auth_char is not None:
+                    await client.start_notify(
+                        self._auth_char,
+                        self._notification_handler_auth,
+                    )
+    
+                await self._authenticate_if_needed()
+    
+            except (BleakDBusError, EOFError) as e:
+                _LOGGER.debug(
+                    "%s: Scale disconnected during setup: %s",
+                    self._model_id,
+                    e,
+                )
+    
+                self._client = None
+    
+                if client.is_connected:
+                    await client.disconnect()
+                    
     async def _authenticate_if_needed(self):
         if self._model_id not in ["eufy T9148", "eufy T9149"]:
             return
@@ -288,11 +326,11 @@ class EufyLifeBLEDevice:
         if self._model_id in ["eufy T9130", "eufy T9150"]:
             if len(data) >= 18 and data[10] in [0x01, 0x05]:
                 self._handle_advertisement_weight_update_t9130_t9150(data)
-        elif self._model_id in ["eufy T9146", "eufy T9147"]:
+        elif self._model_id in ["eufy T9120", "eufy T9146", "eufy T9147"]:
             if len(data) == 18 and data[4] == 0xCF:
                 data_range = data[4:15]
                 if util.validate_checksum(data_range):
-                    self._handle_weight_update_t9146_t9147(data_range)
+                    self._handle_weight_update_t9120_t9146_t9147(data_range)
         elif self._model_id in ["eufy T9148", "eufy T9149"]:
             if len(data) == 19 and data[6] == 0xCF:
                 self._handle_advertisement_weight_update_t9148_t9149(data[6:])
@@ -315,17 +353,6 @@ class EufyLifeBLEDevice:
 
         self._set_state_and_fire_callbacks(EufyLifeBLEState(weight_kg, final_weight_kg, heart_rate, False))
 
-    def _handle_weight_update_t9120(self, data: bytearray) -> None:
-        if len(data) != 11 or data[0] != 0xCF:
-            return
-
-        weight_kg = ((data[4] << 8) | data[3]) / 100
-        is_final = data[9] == 0x00
-        final_weight_kg = weight_kg if is_final else None
-        weight_limit_exceeded = data[9] == 0x02
-
-        self._set_state_and_fire_callbacks(EufyLifeBLEState(weight_kg, final_weight_kg, None, weight_limit_exceeded))
-
     def _handle_weight_update_t9140(self, data: bytearray) -> None:
         if len(data) < 7 or data[6] not in [0xCA, 0xCE]:
             return
@@ -336,16 +363,41 @@ class EufyLifeBLEDevice:
 
         self._set_state_and_fire_callbacks(EufyLifeBLEState(weight_kg, final_weight_kg, None, False))
 
-    def _handle_weight_update_t9146_t9147(self, data: bytearray) -> None:
+    def _handle_weight_update_t9120_t9146_t9147(self, data: bytearray) -> None:
+        """Handle weight + impedance packet for T9120, T9146, T9147.
+        
+        Packet structure (11 bytes):
+          [0]    0xCF signature
+          [1][2] impedance BE × 0.1 (in ohms)
+          [3][4] weight LE / 100 (in kg)
+          [9]    status: 0x00 = final, 0x01 = measuring, 0x02 = limit exceeded
+        """
         if len(data) != 11 or data[0] != 0xCF:
             return
-
+    
         weight_kg = ((data[4] << 8) | data[3]) / 100
         is_final = data[9] == 0x00
         final_weight_kg = weight_kg if is_final else None
         weight_limit_exceeded = data[9] == 0x02
-
-        self._set_state_and_fire_callbacks(EufyLifeBLEState(weight_kg, final_weight_kg, None, weight_limit_exceeded))
+    
+        # Impedance: bytes [1][2] BE × 0.1
+        raw_imp = ((data[2] << 8) | data[1]) * 0.1
+        
+        # Preserve previous impedance if this packet doesn't have a valid reading
+        if 200 <= raw_imp <= 1000:
+            impedance = raw_imp
+        else:
+            impedance = self._state.impedance if self._state else None
+    
+        self._set_state_and_fire_callbacks(
+            EufyLifeBLEState(
+                weight_kg=weight_kg,
+                final_weight_kg=final_weight_kg,
+                heart_rate=None,
+                weight_limit_exceeded=weight_limit_exceeded,
+                impedance=impedance,
+            )
+        )
 
     def _handle_weight_update_t9148_t9149(self, data: bytearray) -> None:
         if len(data) != 16 or data[0] != 0xCF or data[2] != 0x00:
@@ -371,11 +423,16 @@ class EufyLifeBLEDevice:
     def _notification_handler(self, _sender: int, data: bytearray) -> None:
         """Handle notification responses."""
         _LOGGER.debug("%s: Notification received: %s", self._model_id, data.hex())
-
-        if self._model_id == "eufy T9120":
+    
+        if self._model_id in ["eufy T9120", "eufy T9146", "eufy T9147"]:
+            # T9146/T9147 use checksum validation, T9120 doesn't
+            if self._model_id in ["eufy T9146", "eufy T9147"]:
+                if not util.validate_checksum(data):
+                    _LOGGER.debug("Checksum mismatch.")
+                    return
             if len(data) == 11 and data[0] == 0xCF:
-                self._handle_weight_update_t9120(data)
-        if self._model_id == "eufy T9140":
+                self._handle_weight_update_t9120_t9146_t9147(data)
+        elif self._model_id == "eufy T9140":
             if len(data) >= 2 and data[0] == 0xAC and data[1] == 0x02:
                 if len(data) == 16:
                     self._notification_handler(_sender, data[8:15])
@@ -386,17 +443,13 @@ class EufyLifeBLEDevice:
                 else:
                     if len(data) >= 7 and data[6] in [0xCA, 0xCE]:
                         self._handle_weight_update_t9140(data)
-        elif self._model_id in ["eufy T9146", "eufy T9147"]:
-            if not util.validate_checksum(data):
-                _LOGGER.debug("Checksum mismatch.")
-                return
-            if len(data) == 11 and data[0] == 0xCF:
-                self._handle_weight_update_t9146_t9147(data)
         elif self._model_id in ["eufy T9148", "eufy T9149"]:
             if len(data) == 16 and data[0] == 0xCF and data[2] == 0x00:
                 self._handle_weight_update_t9148_t9149(data)
 
     async def _read_battery_level(self):
+        if self._battery_char is None:
+            return
         battery_bytes = await self._client.read_gatt_char(self._battery_char)
         if len(battery_bytes) == 1:
             self._battery_level = battery_bytes[0]
@@ -412,7 +465,7 @@ class EufyLifeBLEDevice:
 
     def _disconnected_callback(self, client: BleakClientWithServiceCache) -> None:
         """Disconnected callback."""
-        self._state = None
+        self._state = EufyLifeBLEState()
         _LOGGER.debug(
             "%s: Disconnected from device", self._model_id
         )
@@ -456,7 +509,7 @@ class EufyLifeBLEDevice:
         self._write_char = self._resolve_characteristic(services, self._model.write_characteristics)
         self._battery_char = self._resolve_characteristic(services, self._model.battery_characteristics)
 
-        return bool((self._auth_char or len(self._model.auth_characteristics) == 0) and self._notify_char and self._write_char and self._battery_char)
+        return bool((self._auth_char or len(self._model.auth_characteristics) == 0) and self._notify_char and self._write_char)
 
     def _resolve_characteristic(self, services: BleakGATTServiceCollection, candidate_characteristics: list[str]):
         for characteristic in candidate_characteristics:
