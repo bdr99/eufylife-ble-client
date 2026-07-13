@@ -29,7 +29,7 @@ MODEL_TO_NAME = {
 MODELS: dict[str, DeviceModel] = {
     "eufy T9120": DeviceModel(
         name="Smart Scale A1",
-        advertisement_data_contains_state=False,
+        advertisement_data_contains_state=True,
         auth_characteristics=[],
         notify_characteristics=["0000FFF4-0000-1000-8000-00805f9b34fb"],
         write_characteristics=["0000FFF1-0000-1000-8000-00805f9b34fb"],
@@ -288,7 +288,7 @@ class EufyLifeBLEDevice:
         if self._model_id in ["eufy T9130", "eufy T9150"]:
             if len(data) >= 18 and data[10] in [0x01, 0x05]:
                 self._handle_advertisement_weight_update_t9130_t9150(data)
-        elif self._model_id in ["eufy T9146", "eufy T9147"]:
+        elif self._model_id in ["eufy T9120", "eufy T9146", "eufy T9147"]:
             if len(data) == 18 and data[4] == 0xCF:
                 data_range = data[4:15]
                 if util.validate_checksum(data_range):
