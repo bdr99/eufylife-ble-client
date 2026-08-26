@@ -219,8 +219,11 @@ class EufyLifeBLEDevice:
             )
             _LOGGER.debug("%s: Connected", self._model_id)
             resolved = self._resolve_characteristics(client.services)
-            if not resolved:
-                # Try to handle services failing to load
+            if not resolved and hasattr(client, "get_services"):
+                # Try to handle services failing to load. Not all BleakClient
+                # implementations expose this legacy method (e.g. Home
+                # Assistant's Bluetooth integration wrapper does not), so
+                # only attempt it when available.
                 resolved = self._resolve_characteristics(await client.get_services())
 
             self._client = client
